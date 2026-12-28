@@ -79,6 +79,54 @@ Fix these security vulnerabilities using best practices:
     return instructions
 
 
+def apply_fixes(results, path, dry_run):
+    """Fix what can be fixed safely. Returns (files changed, results still to deal with)."""
+    from pysec.autofix import FIXABLE_TYPES, plan_fixes
+    
+    root = Path(path)
+    fixes, skipped = plan_fixes(results, root if root.is_dir() else root.parent)
+    for file, reason in skipped:
+        console.print(f"  Skipped {file}: {reason}", markup=False)
+    if not fixes:
+        console.print("[bold yellow]No issues have a safe automatic fix[/bold yellow]")
+        return False, results
+    
+    total = sum(len(f.changes) for f in fixes)
+    if dry_run:
+        console.print(f"[bold yellow]🔍 Dry run - {total} fix(es) would be made:[/bold yellow]")
+        for f in fixes:
+            console.print(f.diff(), markup=False, highlight=False, soft_wrap=True)
+        handled = {f"{f.path}:{line}" for f in fixes for line, _ in f.changes}
+        return False, [r for r in results if r["type"] not in FIXABLE_TYPES or r["location"] not in handled]
+    
+    # The originals are kept, so the fixes can be undone without git.
+    backup = Path(tempfile.mkdtemp(prefix="pysec-backup-"))
+    for number, f in enumerate(fixes, 1):
+        (backup / f"{number}-{f.path.name}").write_bytes(f.original)
+        f.path.write_bytes(f.fixed)
+        for line, message in f.changes:
+            console.print(f"  ✓ {f.path}:{line}: {message}", markup=False, soft_wrap=True)
+    console.print(f"[bold green]✓ Made {total} fix(es) in {len(fixes)} file(s)[/bold green]")
+    console.print(f"  Original files are in {backup}", markup=False, soft_wrap=True)
+    return True, results
+
+
+def show_advice(results):
+    """List what is left for a person to fix, grouped by the advice."""
+    from pysec.autofix import create_fix_suggestion
+    
+    advice = {}
+    for issue in results:
+        text = issue.get("fix") or create_fix_suggestion(issue)
+        advice.setdefault((issue.get("type"), text), []).append(issue.get("location"))
+    if advice:
+        console.print("[bold yellow]These need a person to decide:[/bold yellow]")
+    for (issue_type, text), locations in advice.items():
+        console.print(f"  • {issue_type}: {text}", markup=False)
+        for location in locations:
+            console.print(f"      {location}", markup=False, soft_wrap=True)
+
+
 @click.group()
 @click.version_option(version="0.1.0")
 def main():
@@ -92,8 +140,8 @@ def main():
 @click.option("--format", "-f", type=click.Choice(["text", "json", "html"]), default="text", help="Report format")
 @click.option("--severity", type=click.Choice(["critical", "high", "medium", "low"]), help="Filter by severity")
 @click.option("--full", is_flag=True, help="Enable full scan (IaC, license, privacy, multilang)")
-@click.option("--fix", is_flag=True, help="Switched off for now; use with --dry-run for advice")
-@click.option("--dry-run", is_flag=True, help="With --fix, show advice for each issue")
+@click.option("--fix", is_flag=True, help="Fix issues that have a safe replacement, and give advice on the rest")
+@click.option("--dry-run", is_flag=True, help="With --fix, show the changes without making them")
 @click.option("--opencode", is_flag=True, help="Send issues to OpenCode for intelligent fixing")
 @click.option("--rescan", is_flag=True, help="Rescan after OpenCode fixes")
 @click.option("--cve", is_flag=True, help="Check pinned dependencies with pip-audit (contacts PyPI)")
@@ -101,14 +149,6 @@ def main():
 @click.option("--skip-example", is_flag=True, help="Skip example/demo/doc directories")
 def scan(path, output, format, severity, full, fix, dry_run, opencode, rescan, cve, skip_test, skip_example):
     """Scan a project for security issues"""
-    if fix and not dry_run:
-        raise click.UsageError(
-            "--fix is switched off because it could damage working code. "
-            "Use --fix --dry-run to see advice for each issue."
-        )
-    
-    console.print(f"[bold blue]🔍 Starting security scan of {path}...[/bold blue]")
-    
     def run_scan():
         return Scanner(path, full_scan=full, skip_test=skip_test, skip_example=skip_example, check_dependencies=cve).scan()
     
@@ -117,18 +157,20 @@ def scan(path, output, format, severity, full, fix, dry_run, opencode, rescan, c
     if not cve:
         console.print("  Dependencies were not checked; add --cve to check them")
     
-    if severity:
-        results = [
-            r for r in results
-            if r["severity"] == severity or r["type"] == "scan_error"  # never hide a failed check
-        ]
+    def select(found):
+        if not severity:
+            return found
+        # A failed check is never hidden.
+        return [r for r in found if r["severity"] == severity or r["type"] == "scan_error"]
     
-    if fix and results:
-        from pysec.autofix import create_fix_suggestion
-        console.print("[bold yellow]🔍 Advice only - no files are changed:[/bold yellow]")
-        for issue in results:
-            console.print(f"  • {issue.get('type')}: {issue.get('location')}", markup=False)
-            console.print(f"    → {create_fix_suggestion(issue)}", markup=False)
+    results = select(results)
+    
+    if fix or dry_run:
+        changed, remaining = apply_fixes(results, path, dry_run)
+        if changed:
+            console.print("[bold blue]🔍 Rescanning after fixes...[/bold blue]")
+            results = remaining = select(run_scan())
+        show_advice(remaining)
     
     # OpenCode integration
     if opencode and results:

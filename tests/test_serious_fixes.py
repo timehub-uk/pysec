@@ -64,17 +64,6 @@ def test_folder_named_like_a_source_file_is_not_an_error(tmp_path):
     assert "scan_error" not in [r["type"] for r in results]
 
 
-# 2. --fix
-
-def test_fix_is_refused_and_changes_nothing(tmp_path):
-    source = 'import os\nos.system("x")\nprint(f"hi {os.name}")\n'
-    (tmp_path / "app.py").write_text(source)
-    result = run("scan", tmp_path, "--fix")
-    assert result.exit_code == 2 and "switched off" in result.output
-    assert run("scan", tmp_path, "--fix", "--dry-run").exit_code == 0
-    assert (tmp_path / "app.py").read_text() == source
-
-
 # 3. CI
 
 def test_ci_does_not_install_the_unrelated_pypi_package():
