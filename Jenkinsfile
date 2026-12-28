@@ -4,7 +4,7 @@ pipeline {
     stages {
         stage('Security Scan') {
             steps {
-                sh 'pip install pysec'
+                sh 'pip install .'
                 sh 'pysec scan . --format json --output pysec-report.json'
             }
             post {
@@ -16,7 +16,7 @@ pipeline {
         
         stage('SBOM Generation') {
             steps {
-                sh 'pip install pysec'
+                sh 'pip install .'
                 sh 'python -c "from pysec.sbom import generate_sbom_json; print(generate_sbom_json())" > sbom.json'
             }
             post {

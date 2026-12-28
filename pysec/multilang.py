@@ -5,6 +5,8 @@ Multi-language Support - Scan JavaScript, TypeScript, Go, Rust, Java, C#
 import json
 import re
 from pathlib import Path
+
+from pysec.errors import scan_error
 from typing import Optional
 
 
@@ -149,11 +151,13 @@ def scan_javascript(path: Path) -> list[dict]:
     
     for ext in LANG_EXTENSIONS["javascript"] + LANG_EXTENSIONS["typescript"]:
         for filepath in path.rglob(f"*{ext}"):
+            if not filepath.is_file():
+                continue
             if any(skip in str(filepath) for skip in ["node_modules", ".git"]):
                 continue
             
             try:
-                content = filepath.read_text()
+                content = filepath.read_text(encoding="utf-8", errors="ignore")
                 
                 for issue_type, info in JS_PATTERNS.items():
                     if re.search(info["pattern"], content):
@@ -163,8 +167,8 @@ def scan_javascript(path: Path) -> list[dict]:
                             "description": info["description"],
                             "location": str(filepath)
                         })
-            except:
-                pass
+            except Exception as e:
+                results.append(scan_error("Language", filepath, e))
     
     return results
 
@@ -174,8 +178,10 @@ def scan_go(path: Path) -> list[dict]:
     results = []
     
     for filepath in path.rglob("*.go"):
+        if not filepath.is_file():
+            continue
         try:
-            content = filepath.read_text()
+            content = filepath.read_text(encoding="utf-8", errors="ignore")
             
             for issue_type, info in GO_PATTERNS.items():
                 if re.search(info["pattern"], content):
@@ -185,8 +191,8 @@ def scan_go(path: Path) -> list[dict]:
                         "description": info["description"],
                         "location": str(filepath)
                     })
-        except:
-            pass
+        except Exception as e:
+            results.append(scan_error("Language", filepath, e))
     
     return results
 
@@ -196,11 +202,13 @@ def scan_rust(path: Path) -> list[dict]:
     results = []
     
     for filepath in path.rglob("*.rs"):
+        if not filepath.is_file():
+            continue
         if "target" in str(filepath):
             continue
         
         try:
-            content = filepath.read_text()
+            content = filepath.read_text(encoding="utf-8", errors="ignore")
             
             for issue_type, info in RUST_PATTERNS.items():
                 if re.search(info["pattern"], content):
@@ -210,8 +218,8 @@ def scan_rust(path: Path) -> list[dict]:
                         "description": info["description"],
                         "location": str(filepath)
                     })
-        except:
-            pass
+        except Exception as e:
+            results.append(scan_error("Language", filepath, e))
     
     return results
 
@@ -221,11 +229,13 @@ def scan_java(path: Path) -> list[dict]:
     results = []
     
     for filepath in path.rglob("*.java"):
+        if not filepath.is_file():
+            continue
         if "target" in str(filepath):
             continue
         
         try:
-            content = filepath.read_text()
+            content = filepath.read_text(encoding="utf-8", errors="ignore")
             
             for issue_type, info in JAVA_PATTERNS.items():
                 if re.search(info["pattern"], content):
@@ -235,8 +245,8 @@ def scan_java(path: Path) -> list[dict]:
                         "description": info["description"],
                         "location": str(filepath)
                     })
-        except:
-            pass
+        except Exception as e:
+            results.append(scan_error("Language", filepath, e))
     
     return results
 
@@ -246,11 +256,13 @@ def scan_csharp(path: Path) -> list[dict]:
     results = []
     
     for filepath in path.rglob("*.cs"):
+        if not filepath.is_file():
+            continue
         if "obj" in str(filepath) or "bin" in str(filepath):
             continue
         
         try:
-            content = filepath.read_text()
+            content = filepath.read_text(encoding="utf-8", errors="ignore")
             
             for issue_type, info in CSHARP_PATTERNS.items():
                 if re.search(info["pattern"], content):
@@ -260,8 +272,8 @@ def scan_csharp(path: Path) -> list[dict]:
                         "description": info["description"],
                         "location": str(filepath)
                     })
-        except:
-            pass
+        except Exception as e:
+            results.append(scan_error("Language", filepath, e))
     
     return results
 

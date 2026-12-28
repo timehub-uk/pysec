@@ -4,6 +4,8 @@ import fnmatch
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+from pysec.errors import scan_error
+
 
 SQL_KEYWORDS = {'SELECT', 'INSERT', 'UPDATE', 'DELETE', 'FROM', 'WHERE', 'JOIN', 'DROP', 'CREATE'}
 DANGEROUS_FUNCTIONS = {'eval', 'exec', 'system', 'popen', 'load', 'loads'}
@@ -27,7 +29,7 @@ def scan_file_python(filepath, seen):
     results = []
     
     try:
-        content = filepath.read_text(errors="ignore")
+        content = filepath.read_text(encoding="utf-8", errors="ignore")
         lines = content.split("\n")
         
         # Hex encoding evasion
@@ -492,8 +494,8 @@ def scan_file_python(filepath, seen):
         # AST-based analysis
         results.extend(analyze_ast(filepath))
         
-    except Exception:
-        pass
+    except Exception as e:
+        results.append(scan_error("Python", filepath, e))
     
     return results
 
@@ -504,7 +506,7 @@ def analyze_ast(file_path):
     seen = set()
     
     try:
-        content = file_path.read_text(errors="ignore")
+        content = file_path.read_text(encoding="utf-8", errors="ignore")
         tree = ast.parse(content)
         
         # Track variable assignments for split string detection
@@ -636,8 +638,8 @@ def analyze_ast(file_path):
                                     "location": f"{file_path}:{line}"
                                 })
     
-    except Exception:
-        pass
+    except Exception as e:
+        results.append(scan_error("Python syntax tree", file_path, e))
     
     return results
 
@@ -646,8 +648,6 @@ def ast_unwrap(node):
     """Unwrap AST nodes to get string values"""
     if isinstance(node, ast.Constant):
         return node.value
-    if isinstance(node, ast.Str):  # Python 3.7 compatibility
-        return node.s
     if isinstance(node, ast.JoinedStr):  # f-string
         return ""
     if isinstance(node, ast.BinOp):
@@ -688,6 +688,8 @@ def scan_code_vulnerabilities(path, skip_test=False, skip_example=False, ignore_
     
     files = []
     for filepath in path.rglob("*.py"):
+        if not filepath.is_file():
+            continue
         if "__pycache__" in str(filepath) or "venv" in str(filepath):
             continue
         
@@ -708,8 +710,8 @@ def scan_code_vulnerabilities(path, skip_test=False, skip_example=False, ignore_
             try:
                 file_results = future.result()
                 results.extend(file_results)
-            except Exception:
-                pass
+            except Exception as e:
+                results.append(scan_error("Python", futures[future], e))
     
     return results
 

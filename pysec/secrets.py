@@ -1,16 +1,18 @@
 import re
 from pathlib import Path
 
+from pysec.errors import scan_error
+
 
 SECRET_PATTERNS = {
     "api_key": {
-        "pattern": r"(?i)(api[_-]?key|apikey)\s*[=:]\s*['\"](?!env|var|\$\{|example|test|xxx)[a-zA-Z0-9]{20,})['\"]",
+        "pattern": r"(?i)(api[_-]?key|apikey)['\"]?\s*[=:]\s*['\"](?!env|var|\$\{|example|test|xxx)[a-zA-Z0-9_-]{20,}['\"]",
         "severity": "critical",
         "description": "Potential API key detected",
         "redaction": "api_key=***"
     },
     "aws_key": {
-        "pattern": r"(?i)(aws[_-]?(access[_-]?key|secret)[_-]?(id|key)?)\s*[=:]\s*['\"](?!env|var|\$\{|example|test)[A-Z0-9]{20,})['\"]",
+        "pattern": r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|(?i:aws[_-]?(?:access[_-]?key|secret)(?:[_-]?(?:id|access[_-]?key|key))?)['\"]?\s*[=:]\s*['\"](?!env|var|\$\{|example|test)[A-Za-z0-9/+=]{20,}['\"]",
         "severity": "critical",
         "description": "Potential AWS credentials detected",
         "redaction": "aws_access_key_id=***"
@@ -22,13 +24,13 @@ SECRET_PATTERNS = {
         "redaction": "github_token=***"
     },
     "password": {
-        "pattern": r"(?i)(password|passwd|pwd)\s*[=:]\s*['\"](?!env|var|\$\{|example|test|xxx)[^'\"]+)['\"]",
+        "pattern": r"(?i)(password|passwd|pwd)['\"]?\s*[=:]\s*['\"](?!env|var|\$\{|example|test|xxx)[^'\"\n]+['\"]",
         "severity": "critical",
         "description": "Hardcoded password detected",
         "redaction": "password=***"
     },
     "private_key": {
-        "pattern": r"-----BEGIN\s+(RSA|DSA|EC|OPENSSH|PRIVATE|PGP)\s+PRIVATE\s+KEY-----",
+        "pattern": r"-----BEGIN\s+(?:(?:RSA|DSA|EC|ENCRYPTED)\s+)?PRIVATE\s+KEY-----|-----BEGIN\s+PGP\s+PRIVATE\s+KEY\s+BLOCK-----",
         "severity": "critical",
         "description": "Private key detected",
         "redaction": "-----BEGIN PRIVATE KEY-----"
@@ -83,6 +85,9 @@ SECRET_PATTERNS = {
     }
 }
 
+# Compiled on import, so a broken pattern fails at once instead of hiding every result.
+COMPILED_PATTERNS = {name: re.compile(info["pattern"]) for name, info in SECRET_PATTERNS.items()}
+
 
 IGNORE_PATTERNS = [
     r"/test[s]?/",
@@ -131,6 +136,9 @@ def scan_secrets(path, skip_test=False, skip_example=False, ignore_patterns=None
     
     for ext in extensions:
         for filepath in path.rglob(f"*{ext}"):
+            if not filepath.is_file():
+                continue
+            
             if any(skip in str(filepath) for skip in ["node_modules", ".git", "__pycache__", "venv", ".venv"]):
                 continue
             
@@ -144,26 +152,25 @@ def scan_secrets(path, skip_test=False, skip_example=False, ignore_patterns=None
                 continue
             
             try:
-                content = filepath.read_text(errors="ignore")
-                lines = content.split("\n")
+                content = filepath.read_text(encoding="utf-8", errors="ignore")
                 
                 for secret_type, info in SECRET_PATTERNS.items():
-                    for match in re.finditer(info["pattern"], content):
+                    for match in re.finditer(COMPILED_PATTERNS[secret_type], content):
                         line_num = content[:match.start()].count("\n") + 1
                         key = f"{secret_type}:{filepath}:{line_num}"
                         
                         if key not in seen:
                             seen.add(key)
-                            snippet = lines[line_num - 1].strip()[:80]
                             results.append({
                                 "type": "secret_leak",
                                 "severity": info["severity"],
                                 "description": info["description"],
                                 "redaction": info["redaction"],
                                 "location": f"{filepath}:{line_num}",
-                                "snippet": snippet
+                                # Never the matching line: reports are uploaded and shared.
+                                "snippet": info["redaction"]
                             })
-            except Exception:
-                pass
+            except Exception as e:
+                results.append(scan_error("Secret", filepath, e))
     
     return results

@@ -5,6 +5,8 @@ Infrastructure as Code Scanning - Terraform, CloudFormation, Kubernetes, Ansible
 import json
 import re
 from pathlib import Path
+
+from pysec.errors import scan_error
 from typing import Optional
 
 
@@ -110,8 +112,10 @@ def scan_terraform(path: Path) -> list[dict]:
     results = []
     
     for filepath in path.rglob("*.tf"):
+        if not filepath.is_file():
+            continue
         try:
-            content = filepath.read_text()
+            content = filepath.read_text(encoding="utf-8", errors="ignore")
             
             for issue_type, info in IAC_PATTERNS["terraform"].items():
                 for match in re.finditer(info["pattern"], content, re.IGNORECASE):
@@ -122,8 +126,8 @@ def scan_terraform(path: Path) -> list[dict]:
                         "description": info["description"],
                         "location": f"{filepath}:{line_num}"
                     })
-        except:
-            pass
+        except Exception as e:
+            results.append(scan_error("Infrastructure", filepath, e))
     
     return results
 
@@ -134,11 +138,13 @@ def scan_kubernetes(path: Path) -> list[dict]:
     
     for ext in ["*.yaml", "*.yml"]:
         for filepath in path.rglob(ext):
+            if not filepath.is_file():
+                continue
             if "kubeconfig" in str(filepath):
                 continue
             
             try:
-                content = filepath.read_text()
+                content = filepath.read_text(encoding="utf-8", errors="ignore")
                 
                 for issue_type, info in IAC_PATTERNS["kubernetes"].items():
                     for match in re.finditer(info["pattern"], content, re.IGNORECASE):
@@ -149,8 +155,8 @@ def scan_kubernetes(path: Path) -> list[dict]:
                             "description": info["description"],
                             "location": f"{filepath}:{line_num}"
                         })
-            except:
-                pass
+            except Exception as e:
+                results.append(scan_error("Infrastructure", filepath, e))
     
     return results
 
@@ -161,11 +167,13 @@ def scan_cloudformation(path: Path) -> list[dict]:
     
     for ext in ["*.yaml", "*.yml", "*.json"]:
         for filepath in path.rglob(ext):
+            if not filepath.is_file():
+                continue
             if "template" not in str(filepath).lower():
                 continue
             
             try:
-                content = filepath.read_text()
+                content = filepath.read_text(encoding="utf-8", errors="ignore")
                 
                 for issue_type, info in IAC_PATTERNS["cloudformation"].items():
                     for match in re.finditer(info["pattern"], content, re.IGNORECASE):
@@ -176,8 +184,8 @@ def scan_cloudformation(path: Path) -> list[dict]:
                             "description": info["description"],
                             "location": f"{filepath}:{line_num}"
                         })
-            except:
-                pass
+            except Exception as e:
+                results.append(scan_error("Infrastructure", filepath, e))
     
     return results
 
@@ -187,11 +195,13 @@ def scan_ansible(path: Path) -> list[dict]:
     results = []
     
     for filepath in path.rglob("*.yml"):
+        if not filepath.is_file():
+            continue
         if "ansible" not in str(filepath).lower():
             continue
         
         try:
-            content = filepath.read_text()
+            content = filepath.read_text(encoding="utf-8", errors="ignore")
             
             for issue_type, info in IAC_PATTERNS["ansible"].items():
                 for match in re.finditer(info["pattern"], content, re.IGNORECASE):
@@ -202,8 +212,8 @@ def scan_ansible(path: Path) -> list[dict]:
                         "description": info["description"],
                         "location": f"{filepath}:{line_num}"
                     })
-        except:
-            pass
+        except Exception as e:
+            results.append(scan_error("Infrastructure", filepath, e))
     
     return results
 
