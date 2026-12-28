@@ -6,7 +6,7 @@ stages:
 pysec:
   stage: security
   script:
-    - pip install pysec
+    - pip install .
     - pysec scan . --format json --output pysec-report.json
   artifacts:
     when: always

@@ -1,1 +1,6 @@
-*.pyc\n__pycache__/\n.env
+*.pyc
+__pycache__/
+.env
+*.egg-info/
+build/
+.pytest_cache/

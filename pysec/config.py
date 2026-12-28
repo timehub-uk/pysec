@@ -1,6 +1,8 @@
 import re
 from pathlib import Path
 
+from pysec.errors import scan_error
+
 
 CONFIG_VULNERABILITIES = {
     "exposed_secret": {
@@ -73,6 +75,9 @@ def scan_config_files(path, skip_example=False, ignore_patterns=None):
     
     for ext in config_extensions:
         for filepath in path.rglob(f"*{ext}"):
+            if not filepath.is_file():
+                continue
+            
             if any(skip in str(filepath) for skip in [".git", "venv", ".venv", "node_modules"]):
                 continue
             
@@ -83,7 +88,7 @@ def scan_config_files(path, skip_example=False, ignore_patterns=None):
                 continue
             
             try:
-                content = filepath.read_text(errors="ignore")
+                content = filepath.read_text(encoding="utf-8", errors="ignore")
                 lines = content.split("\n")
                 
                 for vuln_type, info in CONFIG_VULNERABILITIES.items():
@@ -99,7 +104,7 @@ def scan_config_files(path, skip_example=False, ignore_patterns=None):
                                 "description": info["description"],
                                 "location": f"{filepath}:{line_num}"
                             })
-            except Exception:
-                pass
+            except Exception as e:
+                results.append(scan_error("Configuration", filepath, e))
     
     return results

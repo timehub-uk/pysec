@@ -1,7 +1,18 @@
+"""Fix the issues that have a safe replacement, and give advice on the rest.
+
+Only the exact piece of code behind a finding is replaced, using its position in
+the syntax tree. Anything that needs a decision (SQL, eval, passwords, hashes,
+shell commands) is left alone, because a guess could break or change the program.
+"""
+
+import ast
+import difflib
 import re
-import os
+import tokenize
+from dataclasses import dataclass, field
+from io import BytesIO
 from pathlib import Path
-from typing import List, Dict, Optional
+from typing import Dict
 
 
 FIX_STRATEGIES = {
@@ -56,259 +67,6 @@ FIX_STRATEGIES = {
 }
 
 
-LINE_FIXES = {
-    "sql_injection": [],
-    "eval_usage": [],
-    "split_string_secret": [],
-    "hardcoded_secret": [],
-    "command_injection": [],
-    "http_without_https": [
-        (r'http://(?!localhost|127\.0\.0\.1|0\.0\.0\.0)', 'https://', "Replace HTTP with HTTPS"),
-    ],
-    "debug_true": [
-        (r'DEBUG\s*=\s*True', 'DEBUG = os.environ.get("DEBUG", "False")', "Use env var for debug"),
-    ],
-    "debug_enabled": [
-        (r'app\.run\s*\(\s*debug\s*=\s*True', 'app.run(debug=os.environ.get("DEBUG", "False") == "True")', "Use env var for debug"),
-    ],
-    "weak_crypto": [
-        (r'hashlib\.md5\(', 'hashlib.sha256(', "Replace MD5 with SHA256"),
-        (r'hashlib\.sha1\(', 'hashlib.sha256(', "Replace SHA1 with SHA256"),
-        (r'MD5\(', 'SHA256(', "Replace MD5 with SHA256"),
-        (r'SHA1\(', 'SHA256(', "Replace SHA1 with SHA256"),
-    ],
-    "insecure_random": [
-        (r'random\.random\(\)', 'secrets.randbelow(2**32)', "Use secrets module"),
-        (r'random\.randint\(', 'secrets.randbelow(', "Use secrets module"),
-        (r'random\.choice\(', 'secrets.choice(', "Use secrets module"),
-        (r'from random import', 'from secrets import', "Use secrets module"),
-    ],
-    "yaml_load": [
-        (r'yaml\.load\(', 'yaml.safe_load(', "Use safe_load"),
-    ],
-    "pickle_insecure": [
-        (r'pickle\.loads\(', 'json.loads(', "Use JSON"),
-        (r'pickle\.load\(', 'json.load(', "Use JSON"),
-    ],
-    "dynamic_import": [
-        (r'__import__\(', '# __import__() - use static import', "Use static import"),
-    ],
-    "hardcoded_ip": [
-        (r'\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}', 'os.environ.get("HOST", "0.0.0.0")', "Use env var for IP"),
-    ],
-}
-
-
-def fix_file(filepath: Path, issues: List[Dict]) -> bool:
-    """Apply safe fixes to a file based on detected issues"""
-    if not filepath.exists():
-        return False
-    
-    try:
-        content = filepath.read_text()
-        original = content
-        fixes_applied = 0
-        
-        lines = content.split('\n')
-        fixed_lines = []
-        
-        for i, line in enumerate(lines):
-            new_line = line
-            line_key = f"{filepath}:{i+1}"
-            
-            # Check each issue for line-specific fixes
-            for issue in issues:
-                issue_type = issue.get("type", "")
-                issue_location = issue.get("location", "")
-                
-                # Check if this line matches an issue
-                if issue_type in LINE_FIXES:
-                    for pattern, replacement in LINE_FIXES[issue_type]:
-                        if re.search(pattern, line, re.IGNORECASE):
-                            new_line = replacement
-                            fixes_applied += 1
-                            break
-            
-            # Apply safe pattern-based fixes (limited iterations)
-            for _ in range(3):  # Max 3 passes
-                prev_line = new_line
-                
-                # Replace MD5/SHA1
-                new_line = re.sub(r'\.md5\(', '.sha256(', new_line)
-                new_line = re.sub(r'\.sha1\(', '.sha256(', new_line)
-                
-                # Replace random with secrets
-                new_line = re.sub(r'random\.random\(\)', 'secrets.randbelow(2**32)', new_line)
-                new_line = re.sub(r'random\.randint\(', 'secrets.randbelow(', new_line)
-                new_line = re.sub(r'random\.choice\(', 'secrets.choice(', new_line)
-                
-                # Fix SQL injection - replace string formatting with parameterized
-                # Simple case: "SELECT ... % (" -> "SELECT ... ? ("
-                new_line = re.sub(r'"SELECT\s+[^"]+%\s*\(', '"SELECT * FROM table WHERE id = ? (', new_line)
-                new_line = re.sub(r"'SELECT\s+[^']+%\s*\(", "'SELECT * FROM table WHERE id = ? (", new_line)
-                new_line = re.sub(r'"SELECT\s+[^"]+\.format\(', '"SELECT * FROM table WHERE id = ?", ', new_line)
-                new_line = re.sub(r"'SELECT\s+[^']+\.format\(", "'SELECT * FROM table WHERE id = ?', ", new_line)
-                
-                # Replace os.system with comment warning
-                new_line = re.sub(r'os\.system\(', '# WARNING: os.system() is unsafe', new_line)
-                new_line = re.sub(r'os\.popen\(', '# WARNING: os.popen() is unsafe', new_line)
-                
-                # Add shell=False to subprocess calls - only if not already present
-                if 'shell=False' not in new_line and ('subprocess.Popen(' in new_line or 'subprocess.run(' in new_line):
-                    new_line = new_line.rstrip() + '  # WARNING: Consider adding shell=False'
-                
-                # Replace yaml.load with safe_load
-                new_line = re.sub(r'yaml\.load\(', 'yaml.safe_load(', new_line)
-                
-                # Replace pickle with json
-                new_line = re.sub(r'pickle\.loads\(', 'json.loads(', new_line)
-                new_line = re.sub(r'pickle\.load\(', 'json.load(', new_line)
-                
-                # Replace DEBUG=True with env-based
-                new_line = re.sub(r'DEBUG\s*=\s*True', 'DEBUG = os.environ.get("DEBUG", "false").lower() == "true"', new_line)
-                new_line = re.sub(r'DEBUG_MODE\s*=\s*True', 'DEBUG_MODE = os.environ.get("DEBUG_MODE", "false").lower() == "true"', new_line)
-                
-                # Replace hardcoded DB creds
-                new_line = re.sub(r'(mysql|postgresql)://[^:]+:', r'\1://${DB_USER}:', new_line)
-                
-                # Replace hardcoded secrets in f-strings
-                new_line = re.sub(r'f"[^"]*{[^}]+}[^"]*"', '"SECRET_REDACTED"', new_line)
-                new_line = re.sub(r"f'[^']*{[^}]+}[^']*'", '"SECRET_REDACTED"', new_line)
-                
-                # Replace http:// with https://
-                new_line = re.sub(r'http://(?!localhost|127\.0\.0\.1)', 'https://', new_line)
-                
-                # For test files, don't change http to https (tests may need http)
-                
-                # Replace hardcoded passwords/secrets with env var placeholders
-                new_line = re.sub(r'password\s*=\s*["\'][^"\']+["\']', 'password = os.environ.get("PASSWORD")', new_line)
-                new_line = re.sub(r'secret\s*=\s*["\']{8,}', 'secret = os.environ.get("SECRET")', new_line)
-                new_line = re.sub(r'api_key\s*=\s*["\'][^"\']+["\']', 'api_key = os.environ.get("API_KEY")', new_line)
-                new_line = re.sub(r'token\s*=\s*["\'][^"\']+["\']', 'token = os.environ.get("TOKEN")', new_line)
-                new_line = re.sub(r'passwd\s*=\s*["\'][^"\']+["\']', 'passwd = os.environ.get("PASSWD")', new_line)
-                new_line = re.sub(r'private_key\s*=\s*["\'][^"\']+["\']', 'private_key = os.environ.get("PRIVATE_KEY")', new_line)
-                
-                # Replace hardcoded secrets in test files with placeholder comments
-                if 'tests/' in str(filepath) and ('password' in new_line or 'secret' in new_line or 'token' in new_line):
-                    if '=' in new_line and not 'os.environ' in new_line:
-                        new_line = '# ' + new_line.strip() + '  # TODO: use env var'
-                
-                # Skip assert statements - they can be part of control flow
-                # Don't modify lines with assert
-                if 'assert ' in new_line:
-                    pass  # Keep line as-is
-                
-                # Skip dynamic_import in test files - they may be intentional
-                if '__import__' in new_line and 'tests/' in str(filepath):
-                    pass  # Keep test file imports as-is
-                
-                # Replace verify=False with verify=True for SSL
-                new_line = re.sub(r'verify\s*=\s*False', 'verify = True', new_line)
-                new_line = re.sub(r'ssl_verify\s*=\s*False', 'ssl_verify = True', new_line)
-                
-                # Replace weak algorithms
-                new_line = re.sub(r'md5\(', 'sha256(', new_line)
-                new_line = re.sub(r'sha1\(', 'sha256(', new_line)
-                new_line = re.sub(r'hashlib\.new\(', 'hashlib.sha256(', new_line)
-                new_line = re.sub(r'"MD5"', '"SHA256"', new_line)
-                new_line = re.sub(r"'MD5'", "'SHA256'", new_line)
-                
-                # Add warnings for dangerous patterns - but only if it's a full line replacement
-                if new_line.strip().startswith('__import__'):
-                    new_line = '# ' + new_line.strip() + '  # WARNING: dynamic import'
-                elif 'eval(' in new_line and new_line.strip().startswith('eval'):
-                    new_line = '# ' + new_line.strip() + '  # WARNING: eval is unsafe'
-                elif 'exec(' in new_line and new_line.strip().startswith('exec'):
-                    new_line = '# ' + new_line.strip() + '  # WARNING: exec is unsafe'
-                
-                # Path traversal fix - add basename validation
-                if 'base + ' in new_line or 'base +' in new_line:
-                    new_line = re.sub(r'open\(([^)]+)\s*\+', 'open(os.path.join(os.path.dirname(__file__), \1', new_line)
-                    if 'os.path.join' in new_line:
-                        new_line = new_line + '  # Consider using pathlib'
-                
-                # Add pathlib import if using Path
-                if 'Path(' in new_line and 'from pathlib' not in content:
-                    new_line = 'from pathlib import Path\n' + new_line
-                
-                # Replace hardcoded AWS keys
-                new_line = re.sub(r'AKIA[A-Z0-9]{16}', 'AKIA_REDACTED', new_line)
-                
-                if new_line != prev_line:
-                    fixes_applied += 1
-            
-            fixed_lines.append(new_line)
-        
-        content = '\n'.join(fixed_lines)
-        
-        # Add required imports if missing
-        needed_imports = {}
-        for issue in issues:
-            issue_type = issue.get("type", "")
-            if issue_type in ["insecure_random", "weak_crypto"]:
-                needed_imports["secrets"] = "import secrets"
-            elif issue_type in ["hardcoded_secret", "hardcoded_db", "hardcoded_aws", "debug_enabled"]:
-                needed_imports["os"] = "import os"
-            elif issue_type in ["yaml_load"]:
-                needed_imports["yaml"] = "import yaml"
-            elif issue_type in ["pickle_insecure"]:
-                needed_imports["json"] = "import json"
-        
-        for imp_name, imp_stmt in needed_imports.items():
-            if imp_name not in content:
-                content = imp_stmt + "\n" + content
-                fixes_applied += 1
-        
-        if content != original:
-            filepath.write_text(content)
-            return True
-        return False
-    except Exception as e:
-        print(f"Error fixing {filepath}: {e}")
-        return False
-
-
-def fix_issues(scan_results: Dict, target_dir: Path, auto_approve: bool = False) -> Dict:
-    """Fix all issues in scan results"""
-    fixed_files = {}
-    issues_by_file = {}
-    
-    # Normalize target_dir - if scanning 'lib', target_dir is already lib
-    # The issue locations are relative to the repo root
-    # So we need to go up one level if target_dir is 'lib'
-    scan_root = target_dir.parent if target_dir.name == 'lib' else target_dir
-    
-    for issue in scan_results.get("issues", []):
-        location = issue.get("location", "")
-        if ":" in location:
-            parts = location.rsplit(":", 1)
-            if len(parts) == 2:
-                filepath, line = parts
-            
-            # Try multiple path combinations
-            full_path = scan_root / filepath
-            
-            # If not found, try with target_dir prefix
-            if not full_path.exists():
-                full_path = target_dir / filepath
-            
-            if full_path.exists() and full_path not in issues_by_file:
-                issues_by_file[full_path] = []
-                issues_by_file[full_path].append(issue)
-            elif full_path.exists():
-                issues_by_file[full_path].append(issue)
-    
-    for filepath, issues in issues_by_file.items():
-        if fix_file(filepath, issues):
-            fixed_files[str(filepath)] = len(issues)
-    
-    return {
-        "fixed_files": len(fixed_files),
-        "files": fixed_files,
-        "summary": f"Fixed {sum(fixed_files.values())} issues in {len(fixed_files)} files"
-    }
-
-
 def create_fix_suggestion(issue: Dict) -> str:
     """Generate a fix suggestion for an issue"""
     issue_type = issue.get("type", "")
@@ -317,15 +75,232 @@ def create_fix_suggestion(issue: Dict) -> str:
     return "Manual review required"
 
 
-def get_required_imports(issue_type: str) -> List[str]:
-    """Get required imports for fixing an issue type"""
-    imports = {
-        "insecure_random": ["import secrets"],
-        "hardcoded_secret": ["import os"],
-        "hardcoded_db": ["import os"],
-        "hardcoded_aws": ["import os"],
-        "debug_enabled": ["import os"],
-        "yaml_load": ["import yaml"],
-        "command_injection": ["import subprocess"],
-    }
-    return imports.get(issue_type, [])
+FIXABLE_TYPES = {"yaml_load", "insecure_random", "debug_true", "debug_enabled", "ssl_disabled"}
+UNSAFE_LOADERS = {"Loader", "UnsafeLoader", "FullLoader"}
+SECRET_WORDS = {
+    "token", "tokens", "password", "passwords", "passwd", "passcode", "secret", "secrets", "otp", "nonce",
+    "salt", "session", "csrf", "credential", "credentials", "apikey", "key", "keys",
+}
+ENV_DEBUG = b'os.environ.get("DEBUG", "").lower() == "true"'
+
+
+@dataclass
+class FileFix:
+    path: Path
+    original: bytes
+    fixed: bytes
+    changes: list = field(default_factory=list)  # (line number, what changed)
+
+    def diff(self):
+        before = self.original.decode("utf-8-sig").splitlines()
+        after = self.fixed.decode("utf-8-sig").splitlines()
+        return "\n".join(difflib.unified_diff(before, after, str(self.path), str(self.path), lineterm="", n=0))
+
+
+class _Source:
+    """File content addressed by syntax tree positions, which count UTF-8 bytes."""
+
+    def __init__(self, content):
+        self.content = content
+        self.starts = [0]
+        for line in content.splitlines(keepends=True):
+            self.starts.append(self.starts[-1] + len(line))
+
+    def span(self, node):
+        return (self.starts[node.lineno - 1] + node.col_offset,
+                self.starts[node.end_lineno - 1] + node.end_col_offset)
+
+    def text(self, node):
+        start, end = self.span(node)
+        return self.content[start:end]
+
+
+def _words(name):
+    return {w.lower() for w in re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+", name)}
+
+
+def _target_names(node):
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return [node.name]
+    if isinstance(node, ast.keyword):
+        return [node.arg or ""]
+    targets = node.targets if isinstance(node, ast.Assign) else [getattr(node, "target", None)]
+    return [getattr(t, "id", None) or getattr(t, "attr", None) or "" for t in targets]
+
+
+def _walk(node, names=()):
+    """Yield (node, names it is stored under), such as the function or variable."""
+    yield node, names
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Assign, ast.AnnAssign, ast.keyword)):
+        names = (*names, *_target_names(node))
+    for child in ast.iter_child_nodes(node):
+        yield from _walk(child, names)
+
+
+def _is_module_call(node, module, attributes=None):
+    func = node.func
+    return (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == module
+            and (attributes is None or func.attr in attributes))
+
+
+def _fix_yaml(source, call):
+    """yaml.load(x[, Loader=<unsafe>]) -> yaml.safe_load(x)"""
+    if source.text(call.func) != b"yaml.load" or not call.args or isinstance(call.args[0], ast.Starred):
+        return []
+    extra = call.args[1:] + call.keywords
+    edits = [(*source.span(call.func), b"yaml.safe_load")]
+    if not extra:
+        return edits
+    if len(extra) != 1:
+        return []
+    loader = extra[0]
+    if isinstance(loader, ast.keyword):
+        if loader.arg != "Loader":
+            return []
+        loader = loader.value
+    if not (isinstance(loader, ast.Attribute) and isinstance(loader.value, ast.Name)
+            and loader.value.id == "yaml" and loader.attr in UNSAFE_LOADERS):
+        return []
+    gap_start, end = source.span(call.args[0])[1], source.span(loader)[1]
+    if not re.fullmatch(rb"\s*,\s*(Loader\s*=\s*)?yaml\.\w+", source.content[gap_start:end]):
+        return []
+    return edits + [(gap_start, end, b"")]
+
+
+def _binds(tree, module):
+    """True when a name means the module everywhere in the file."""
+    imported = False
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                if bound != module:
+                    continue
+                if isinstance(node, ast.ImportFrom) or alias.name.split(".")[0] != module or alias.asname:
+                    return None  # the name means something else
+                imported = True
+        elif isinstance(node, ast.Name) and node.id == module and not isinstance(node.ctx, ast.Load):
+            return None
+        elif isinstance(node, ast.arg) and node.arg == module:
+            return None
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == module:
+            return None
+    return imported
+
+
+def _import_os(source, tree, before_line):
+    """Return the edit that adds "import os", [] if not needed, or None if not possible."""
+    for node in tree.body:
+        if (isinstance(node, ast.Import) and node.lineno < before_line
+                and any(a.name.split(".")[0] == "os" and not a.asname for a in node.names)):
+            return []
+    for index, node in enumerate(tree.body):
+        docstring = index == 0 and isinstance(node, ast.Expr) and isinstance(getattr(node.value, "value", None), str)
+        if docstring or (isinstance(node, ast.ImportFrom) and node.module == "__future__"):
+            continue
+        line = min([node.lineno, *(d.lineno for d in getattr(node, "decorator_list", []))])
+        start = source.starts[line - 1]
+        if node.lineno == line and node.col_offset:
+            return None  # shares its line with an earlier statement
+        newline = b"\r\n" if b"\r\n" in source.content else b"\n"
+        return [(start, start, b"import os" + newline)]
+    return None
+
+
+def fix_source(content, issues_by_line):
+    """Fix one Python file. issues_by_line maps line number -> issue types found there.
+
+    Returns (new content, [(line, what changed)]).
+    """
+    tree = ast.parse(content)
+    source = _Source(content)
+    modules = {name: _binds(tree, name) for name in ("yaml", "random", "requests", "os")}
+    seeded = any(isinstance(n, ast.Call) and _is_module_call(n, "random", {"seed", "setstate"}) for n in ast.walk(tree))
+    edits, changes, os_lines = [], [], []
+
+    def found(line, *types):
+        return issues_by_line.get(line, set()) & set(types)
+
+    def add(line, message, new_edits):
+        if new_edits:
+            edits.extend(new_edits)
+            changes.append((line, message))
+        return bool(new_edits)
+
+    def add_debug(value):
+        if modules["os"] is None or source.text(value) != b"True":
+            return
+        if add(value.lineno, "debug mode is now off unless the DEBUG environment variable is true",
+               [(*source.span(value), ENV_DEBUG)]):
+            os_lines.append(value.lineno)
+
+    for node, names in _walk(tree):
+        if isinstance(node, ast.Assign) and found(node.lineno, "debug_true", "debug_enabled"):
+            if [getattr(t, "id", None) for t in node.targets] == ["DEBUG"]:
+                add_debug(node.value)
+        if not isinstance(node, ast.Call):
+            continue
+
+        if modules["yaml"] and _is_module_call(node, "yaml", {"load"}) and found(node.lineno, "yaml_load"):
+            add(node.lineno, "yaml.load is now yaml.safe_load", _fix_yaml(source, node))
+
+        if (modules["random"] and not seeded and found(node.lineno, "insecure_random")
+                and _is_module_call(node, "random", {"random", "choice", "randint", "randrange"})
+                and any(_words(n) & SECRET_WORDS for n in names)
+                and source.text(node.func) == b"random." + node.func.attr.encode()):
+            add(node.lineno, "random value for a secret now comes from the operating system",
+                [(*source.span(node.func), b"random.SystemRandom()." + node.func.attr.encode())])
+
+        for keyword in node.keywords:
+            line = keyword.value.lineno
+            if (keyword.arg == "debug" and isinstance(node.func, ast.Attribute) and node.func.attr == "run"
+                    and found(line, "debug_true", "debug_enabled")):
+                add_debug(keyword.value)
+            elif (keyword.arg == "verify" and modules["requests"] and _is_module_call(node, "requests")
+                    and found(line, "ssl_disabled") and source.text(keyword.value) == b"False"):
+                add(line, "HTTPS certificates are now checked", [(*source.span(keyword.value), b"True")])
+
+    if os_lines:
+        import_edit = _import_os(source, tree, min(os_lines))
+        if import_edit is None:
+            return content, []
+        edits += import_edit
+
+    for start, end, new in sorted(edits, reverse=True):
+        content = content[:start] + new + content[end:]
+    ast.parse(content)  # never hand back a file that no longer parses
+    return content, sorted(changes)
+
+
+def plan_fixes(results, root):
+    """Work out the fixes for scan results, without changing any file.
+
+    Returns (list of FileFix, list of (path, reason) for files that were skipped).
+    """
+    root = Path(root).resolve()
+    by_file = {}
+    for issue in results:
+        path, _, line = issue.get("location", "").rpartition(":")
+        if path.endswith(".py") and line.isdigit():
+            by_file.setdefault(Path(path), {}).setdefault(int(line), set()).add(issue.get("type"))
+
+    fixes, skipped = [], []
+    for path, issues_by_line in sorted(by_file.items()):
+        try:
+            resolved = path.resolve()
+            if root != resolved and root not in resolved.parents:
+                skipped.append((path, "it is a link to a file outside the scanned folder"))
+                continue
+            original = path.read_bytes()
+            encoding, _ = tokenize.detect_encoding(BytesIO(original).readline)
+            if encoding not in ("utf-8", "utf-8-sig"):
+                skipped.append((path, f"it uses the {encoding} encoding"))
+                continue
+            bom = original[:3] if encoding == "utf-8-sig" else b""
+            fixed, changes = fix_source(original[len(bom):], issues_by_line)
+        except (OSError, SyntaxError, ValueError, RecursionError) as e:
+            skipped.append((path, f"it could not be read as Python ({type(e).__name__})"))
+            continue
+        if changes:
+            fixes.append(FileFix(path, original, bom + fixed, changes))
+    return fixes, skipped

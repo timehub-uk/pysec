@@ -6,6 +6,9 @@ Webhook handler for pysec - receives scan results from CI/CD
 import json
 import hmac
 import hashlib
+import os
+import re
+import uuid
 from pathlib import Path
 from flask import Flask, request, jsonify
 from datetime import datetime
@@ -13,33 +16,36 @@ from datetime import datetime
 
 app = Flask(__name__)
 
-WEBHOOK_SECRET = None  # Set via WEBHOOK_SECRET env var
 RESULTS_DIR = Path("scan-results")
 
 
-def verify_signature(payload):
-    if not WEBHOOK_SECRET:
-        return True  # Skip verification if no secret set
-    
-    signature = request.headers.get("X-Signature")
-    if not signature:
-        return False
-    
-    expected = hmac.new(
-        WEBHOOK_SECRET.encode(),
-        payload,
-        hashlib.sha256
-    ).hexdigest()
-    
-    return hmac.compare_digest(f"sha256={expected}", signature)
+def get_secret():
+    # Read when needed, so it also works under gunicorn and "flask run".
+    return os.environ.get("WEBHOOK_SECRET", "")
+
+
+def verify_signature(payload, secret):
+    signature = request.headers.get("X-Signature", "")
+    expected = "sha256=" + hmac.new(secret.encode(), payload, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected.encode(), signature.encode())
+
+
+def safe_name(value):
+    """Turn a repository or branch name into text that cannot change the folder."""
+    return re.sub(r"[^A-Za-z0-9_-]+", "-", str(value)).strip("-")[:80] or "unknown"
 
 
 @app.route("/webhook", methods=["POST"])
 def handle_webhook():
-    if not verify_signature(request.data):
+    secret = get_secret()
+    if not secret:
+        return jsonify({"error": "WEBHOOK_SECRET is not set on the server"}), 503
+    if not verify_signature(request.get_data(), secret):
         return jsonify({"error": "Invalid signature"}), 401
     
-    data = request.json
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not isinstance(data.get("results", {}), dict):
+        return jsonify({"error": "Expected a JSON object"}), 400
     
     if data.get("event") == "scan_completed":
         results = data.get("results", {})
@@ -47,7 +53,7 @@ def handle_webhook():
         branch = data.get("branch", "unknown")
         
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        filename = RESULTS_DIR / f"{repo}_{branch}_{timestamp}.json"
+        filename = RESULTS_DIR / f"{safe_name(repo)}_{safe_name(branch)}_{timestamp}_{uuid.uuid4().hex[:8]}.json"
         
         RESULTS_DIR.mkdir(exist_ok=True)
         filename.write_text(json.dumps(results, indent=2))
@@ -87,6 +93,6 @@ def health():
 
 
 if __name__ == "__main__":
-    import os
-    WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET")
+    if not get_secret():
+        raise SystemExit("Set the WEBHOOK_SECRET environment variable first")
     app.run(host="0.0.0.0", port=8080)

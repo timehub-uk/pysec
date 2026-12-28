@@ -20,7 +20,11 @@ jobs:
       
       - name: Install pysec
         run: |
-          pip install -e .
+          pip install -e ".[test]"
+      
+      - name: Run tests
+        run: |
+          python -m pytest
       
       - name: Run security scan
         run: |

@@ -5,6 +5,8 @@ Privacy and PII Analysis - Detect handling of personally identifiable informatio
 import re
 from pathlib import Path
 
+from pysec.errors import scan_error
+
 
 PII_PATTERNS = {
     "email": {
@@ -87,11 +89,13 @@ def scan_pii(path: Path = Path(".")) -> list[dict]:
     
     for ext in extensions:
         for filepath in path.rglob(f"*{ext}"):
+            if not filepath.is_file():
+                continue
             if any(skip in str(filepath) for skip in ["node_modules", ".git", "venv", "__pycache__"]):
                 continue
             
             try:
-                content = filepath.read_text(errors="ignore")
+                content = filepath.read_text(encoding="utf-8", errors="ignore")
                 
                 for pii_type, info in PII_PATTERNS.items():
                     matches = re.findall(info["pattern"], content, re.IGNORECASE)
@@ -103,8 +107,8 @@ def scan_pii(path: Path = Path(".")) -> list[dict]:
                             "description": f"{info['description']} ({count} occurrences)",
                             "location": str(filepath)
                         })
-            except:
-                pass
+            except Exception as e:
+                results.append(scan_error("Privacy", filepath, e))
     
     return results
 
@@ -114,11 +118,13 @@ def check_privacy_compliance(path: Path = Path(".")) -> list[dict]:
     results = []
     
     for filepath in path.rglob("*.py"):
+        if not filepath.is_file():
+            continue
         if "__pycache__" in str(filepath):
             continue
         
         try:
-            content = filepath.read_text(errors="ignore")
+            content = filepath.read_text(encoding="utf-8", errors="ignore")
             content_lower = content.lower()
             
             gdpr_count = sum(1 for kw in GDPR_KEYWORDS if kw in content_lower)
@@ -148,8 +154,8 @@ def check_privacy_compliance(path: Path = Path(".")) -> list[dict]:
                     "description": f"HIPAA related keywords found ({hipaa_count} occurrences)",
                     "location": str(filepath)
                 })
-        except:
-            pass
+        except Exception as e:
+            results.append(scan_error("Privacy", filepath, e))
     
     return results
 

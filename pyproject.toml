@@ -11,11 +11,15 @@ requires-python = ">=3.9"
 dependencies = [
     "click>=8.1.0",
     "rich>=13.7.0",
+    "packaging>=22.0",
+    "pip-audit>=2.7.0",
+    "tomli>=2.0; python_version < '3.11'",
 ]
 
 [project.optional-dependencies]
 web = ["flask>=2.0"]
 dashboard = ["flask>=2.0"]
+test = ["pytest>=8.0", "flask>=2.0"]
 
 [project.scripts]
 pysec = "pysec.cli:main"

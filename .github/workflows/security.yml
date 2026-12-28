@@ -22,7 +22,7 @@ jobs:
           python-version: '3.11'
 
       - name: Install pysec
-        run: pip install pysec
+        run: pip install .
 
       - name: Run security scan
         run: pysec scan . --format json --output pysec-results.json
